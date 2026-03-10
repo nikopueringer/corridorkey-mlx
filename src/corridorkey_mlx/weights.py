@@ -31,7 +31,7 @@ from rich.progress import (
 PACKAGE_NAME = "corridorkey-mlx"
 PACKAGE_SLUG = "corridorkey_mlx"
 
-DEFAULT_GITHUB_OWNER = "cristopheryates"
+DEFAULT_GITHUB_OWNER = "nikopueringer"
 DEFAULT_GITHUB_REPO = "corridorkey-mlx"
 
 DEFAULT_ASSET_NAME = "corridorkey_mlx.safetensors"
