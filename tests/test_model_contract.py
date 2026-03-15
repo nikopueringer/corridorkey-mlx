@@ -30,7 +30,7 @@ def test_package_imports() -> None:
     import corridorkey_mlx.model  # noqa: F401
     import corridorkey_mlx.utils  # noqa: F401
 
-    assert corridorkey_mlx.__version__ == "0.1.0"
+    assert corridorkey_mlx.__version__ == "2.1.0"
 
 
 # ---------------------------------------------------------------------------
@@ -54,6 +54,9 @@ EXPECTED_SHAPES: dict[str, tuple[int, ...]] = {
 def model_output() -> dict[str, mx.array]:
     """Forward pass with random weights, materialized once."""
     model = GreenFormer(img_size=IMG_SIZE)
+    model.alpha_decoder.fold_bn()
+    model.fg_decoder.fold_bn()
+    model.refiner.prepare_inference()
     x = mx.random.normal((1, IMG_SIZE, IMG_SIZE, 4))
     out = model(x)
     # mx.eval is MLX array materialization, not Python eval()
@@ -93,11 +96,11 @@ def test_sigmoid_outputs_in_range(model_output: dict[str, mx.array]) -> None:
 # Backbone shape contract
 # ---------------------------------------------------------------------------
 
+BACKBONE_STRIDES = [4, 8, 16, 32]
+BACKBONE_CHANNELS = [112, 224, 448, 896]
 BACKBONE_SHAPES = [
-    (1, 128, 128, 112),  # stride 4
-    (1, 64, 64, 224),  # stride 8
-    (1, 32, 32, 448),  # stride 16
-    (1, 16, 16, 896),  # stride 32
+    (1, IMG_SIZE // s, IMG_SIZE // s, c)
+    for s, c in zip(BACKBONE_STRIDES, BACKBONE_CHANNELS)
 ]
 
 
@@ -170,9 +173,10 @@ def test_deterministic_output() -> None:
     mx.eval(out2)  # noqa: S307
 
     for key in out1:
-        np.testing.assert_array_equal(
-            np.array(out1[key]), np.array(out2[key]), err_msg=f"{key} not deterministic"
-        )
+        # Metal GroupNorm uses atomic reductions — ~1e-11 per call, cascades
+        # through 9 GN calls in refiner to ~1e-5 on delta_logits (scaled 10x)
+        diff = float(np.max(np.abs(np.array(out1[key]) - np.array(out2[key]))))
+        assert diff < 1e-4, f"{key} not deterministic: max_diff={diff:.2e}"
 
 
 # ---------------------------------------------------------------------------
@@ -256,11 +260,9 @@ def test_fused_decode_matches_unfused() -> None:
     mx.eval(out_f)  # noqa: S307
 
     for key in out_u:
-        np.testing.assert_array_equal(
-            np.array(out_u[key]),
-            np.array(out_f[key]),
-            err_msg=f"{key} differs between fused and unfused decode",
-        )
+        # Metal GroupNorm kernel may produce tiny differences across invocations
+        diff = float(np.max(np.abs(np.array(out_u[key]) - np.array(out_f[key]))))
+        assert diff < 1e-4, f"{key} fused vs unfused: max_diff={diff:.2e}"
 
 
 def test_fp32_default_unchanged() -> None:
@@ -285,11 +287,9 @@ def test_fp32_default_unchanged() -> None:
     mx.eval(out_explicit)  # noqa: S307
 
     for key in out_default:
-        np.testing.assert_array_equal(
-            np.array(out_default[key]),
-            np.array(out_explicit[key]),
-            err_msg=f"{key} differs between default and explicit fp32",
-        )
+        # Metal GroupNorm kernel may produce tiny differences across invocations
+        diff = float(np.max(np.abs(np.array(out_default[key]) - np.array(out_explicit[key]))))
+        assert diff < 1e-4, f"{key} default vs explicit fp32: max_diff={diff:.2e}"
 
 
 # ---------------------------------------------------------------------------
@@ -331,8 +331,6 @@ def test_slim_matches_full_output() -> None:
     mx.eval(out_slim)  # noqa: S307
 
     for key in SLIM_KEYS:
-        np.testing.assert_array_equal(
-            np.array(out_full[key]),
-            np.array(out_slim[key]),
-            err_msg=f"{key} differs between slim and full forward",
-        )
+        # Metal GroupNorm kernel may produce tiny differences across invocations
+        diff = float(np.max(np.abs(np.array(out_full[key]) - np.array(out_slim[key]))))
+        assert diff < 1e-4, f"{key} slim vs full: max_diff={diff:.2e}"

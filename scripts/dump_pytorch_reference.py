@@ -312,7 +312,11 @@ def load_checkpoint(model: GreenFormer, checkpoint_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Tensor dumping
 # ---------------------------------------------------------------------------
-def dump_fixtures(outputs: dict[str, torch.Tensor | list[torch.Tensor]], output_dir: Path) -> None:
+def dump_fixtures(
+    outputs: dict[str, torch.Tensor | list[torch.Tensor]],
+    output_dir: Path,
+    filename: str = FIXTURE_FILENAME,
+) -> None:
     """Save all intermediate tensors to a single .npz file."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -328,7 +332,7 @@ def dump_fixtures(outputs: dict[str, torch.Tensor | list[torch.Tensor]], output_
         assert isinstance(tensor, torch.Tensor), f"Expected Tensor for {name}, got {type(tensor)}"
         arrays[name] = tensor.cpu().numpy()
 
-    out_path = output_dir / FIXTURE_FILENAME
+    out_path = output_dir / filename
     np.savez(out_path, **arrays)
     console.print(f"\n[green]Saved fixtures to {out_path}[/green]")
 
@@ -388,6 +392,36 @@ def print_shape_report(outputs: dict[str, torch.Tensor | list[torch.Tensor]]) ->
 
 
 # ---------------------------------------------------------------------------
+# Real image loading
+# ---------------------------------------------------------------------------
+IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406]).reshape(1, 3, 1, 1)
+IMAGENET_STD = torch.tensor([0.229, 0.224, 0.225]).reshape(1, 3, 1, 1)
+
+
+def _load_real_input(image_path: Path, hint_path: Path, img_size: int) -> torch.Tensor:
+    """Load real image + hint, preprocess to match model input format.
+
+    Returns (1, 4, img_size, img_size) tensor: ImageNet-normalized RGB + raw hint.
+    """
+    from PIL import Image
+
+    # Load and resize RGB
+    rgb_pil = Image.open(image_path).convert("RGB")
+    rgb_pil = rgb_pil.resize((img_size, img_size), Image.Resampling.BICUBIC)
+    rgb = torch.from_numpy(np.array(rgb_pil)).float() / 255.0  # (H, W, 3)
+    rgb = rgb.permute(2, 0, 1).unsqueeze(0)  # (1, 3, H, W)
+    rgb = (rgb - IMAGENET_MEAN) / IMAGENET_STD
+
+    # Load and resize hint
+    hint_pil = Image.open(hint_path).convert("L")
+    hint_pil = hint_pil.resize((img_size, img_size), Image.Resampling.BICUBIC)
+    hint = torch.from_numpy(np.array(hint_pil)).float() / 255.0  # (H, W)
+    hint = hint.unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+
+    return torch.cat([rgb, hint], dim=1)  # (1, 4, H, W)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main() -> None:
@@ -410,6 +444,30 @@ def main() -> None:
         default=SEED,
         help="Random seed for deterministic input",
     )
+    parser.add_argument(
+        "--img-size",
+        type=int,
+        default=IMG_SIZE,
+        help="Input resolution (default: 512)",
+    )
+    parser.add_argument(
+        "--image",
+        type=Path,
+        default=None,
+        help="Real RGB image (uses this instead of random noise)",
+    )
+    parser.add_argument(
+        "--hint",
+        type=Path,
+        default=None,
+        help="Grayscale alpha hint for --image",
+    )
+    parser.add_argument(
+        "--fixture-name",
+        type=str,
+        default=None,
+        help="Output filename (default: golden.npz or golden_{img_size}.npz)",
+    )
     args = parser.parse_args()
 
     if not args.checkpoint.exists():
@@ -417,21 +475,30 @@ def main() -> None:
         console.print("Download CorridorKey_v1.0.pth and place it in checkpoints/")
         raise SystemExit(1)
 
+    if args.image and not args.hint:
+        console.print("[red]--hint required when --image is provided[/red]")
+        raise SystemExit(1)
+
     # Deterministic setup
     torch.manual_seed(args.seed)
     torch.set_grad_enabled(False)
 
-    console.print("[bold]Building GreenFormer model...[/bold]")
-    model = GreenFormer()
+    console.print(f"[bold]Building GreenFormer model (img_size={args.img_size})...[/bold]")
+    model = GreenFormer(img_size=args.img_size)
     # Set to evaluation mode (disables dropout, uses running stats for BatchNorm)
     model.train(False)
 
     console.print(f"[bold]Loading checkpoint: {args.checkpoint}[/bold]")
     load_checkpoint(model, args.checkpoint)
 
-    # Deterministic input
-    torch.manual_seed(args.seed)
-    sample_input = torch.randn(1, INPUT_CHANNELS, IMG_SIZE, IMG_SIZE)
+    if args.image is not None:
+        # Real image + hint input
+        sample_input = _load_real_input(args.image, args.hint, args.img_size)
+        console.print(f"[bold]Loaded real input: {args.image} + {args.hint}[/bold]")
+    else:
+        # Deterministic random input (original behavior)
+        torch.manual_seed(args.seed)
+        sample_input = torch.randn(1, INPUT_CHANNELS, args.img_size, args.img_size)
 
     shape_str = str(tuple(sample_input.shape))
     console.print(f"[bold]Running forward pass (input shape: {shape_str})...[/bold]")
@@ -440,8 +507,16 @@ def main() -> None:
     # Add input to outputs for completeness
     outputs = {"input": sample_input, **outputs}
 
+    # Resolve fixture filename
+    if args.fixture_name:
+        fixture_name = args.fixture_name
+    elif args.img_size != IMG_SIZE:
+        fixture_name = f"golden_{args.img_size}.npz"
+    else:
+        fixture_name = FIXTURE_FILENAME
+
     print_shape_report(outputs)
-    dump_fixtures(outputs, args.output_dir)
+    dump_fixtures(outputs, args.output_dir, filename=fixture_name)
     dump_weights(model, args.output_dir)
 
 

@@ -1,6 +1,6 @@
 [project]
 name = "corridorkey-mlx"
-version = "0.1.0"
+version = "2.1.0"
 description = "MLX inference port of CorridorKey for Apple Silicon"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,9 @@ dev = [
     "pytest-xdist>=3.8.0",
     "ruff>=0.15.4",
     "ty>=0.0.19",
+]
+video = [
+    "opencv-python-headless>=4.8.0",
 ]
 reference = [
     "timm>=1.0.25",

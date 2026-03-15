@@ -1,3 +1,6 @@
+# Metal GPU traces
+*.gputrace/
+
 # Python-generated files
 __pycache__/
 *.py[oc]
@@ -15,6 +18,9 @@ checkpoints/
 # Large generated fixtures (golden .npz kept small; regenerate with dump script)
 reference/fixtures/*.npz
 
+# Video test footage (large binary frames)
+reference/video/
+
 # Sample images
 samples/
 
@@ -30,4 +36,10 @@ artifacts/
 # OS files
 .DS_Store
 
-*.safetensors*
+# Allow release checksum
+!corridorkey_mlx.safetensors.sha256
+
+# Research lab artifacts (machine-local, not committed)
+research/artifacts/
+research/best_result.json
+research/best_result_*.json
