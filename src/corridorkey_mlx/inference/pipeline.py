@@ -46,9 +46,9 @@ def load_model(
     wired_limit_bytes: int | None = WIRED_LIMIT_BYTES,
     cache_limit_bytes: int | None = CACHE_LIMIT_BYTES,
     backbone_bf16_stages123: bool = False,
-    decoder_dtype: mx.Dtype | None = mx.bfloat16,
+    decoder_dtype: mx.Dtype | None = None,
     refiner_skip_confidence: float | None = None,
-    refiner_tile_size: int | None = 1024,
+    refiner_tile_size: int | None = None,
     refiner_frozen_gn: bool = True,
     backbone_size: int | None = None,
 ) -> GreenFormer:

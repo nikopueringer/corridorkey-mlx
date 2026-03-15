@@ -109,7 +109,7 @@ class TestEngineIntegration:
         assert result["alpha"].shape == (h, w)
         assert result["fg"].shape == (h, w, 3)
         assert result["comp"].shape == (h, w, 3)
-        assert result["processed"].shape == (h, w, 3)
+        assert result["processed"].shape == (h, w, 4)
 
     def test_output_dtypes(self, engine: CorridorKeyMLXEngine) -> None:
         image = np.random.default_rng(42).integers(0, 256, (64, 64, 3), dtype=np.uint8)

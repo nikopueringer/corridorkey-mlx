@@ -26,6 +26,7 @@ from corridorkey_mlx.io.image import (
     preprocess,
 )
 from corridorkey_mlx.io.preprocess_mlx import preprocess_mlx
+from corridorkey_mlx.utils.color import linear_to_srgb, srgb_to_linear
 
 if TYPE_CHECKING:
     from corridorkey_mlx.model.corridorkey import GreenFormer
@@ -69,7 +70,7 @@ class CorridorKeyMLXEngine:
         # result["alpha"]     — (H, W) uint8
         # result["fg"]        — (H, W, 3) uint8
         # result["comp"]      — (H, W, 3) uint8
-        # result["processed"] — (H, W, 3) uint8
+        # result["processed"] — (H, W, 4) uint8 RGBA premultiplied
     """
 
     _despill_warned: bool = False
@@ -97,6 +98,7 @@ class CorridorKeyMLXEngine:
         # With compilation: the compiler handles fusion, so larger buffers
         # let the graph optimizer see more operations to fuse.
         import os
+
         if not compile:
             os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "2")
             os.environ.setdefault("MLX_MAX_OPS_PER_BUFFER", "2")
@@ -113,9 +115,14 @@ class CorridorKeyMLXEngine:
             # Tiled: model runs at tile_size, input stays full-res
             self._img_size = self._tile_size
             self._model: GreenFormer = load_model(
-                checkpoint, img_size=self._tile_size, compile=False, slim=True,
+                checkpoint,
+                img_size=self._tile_size,
+                compile=False,
+                slim=True,
                 backbone_size=backbone_size,
-                refiner_dtype=mx.float16,
+                decoder_dtype=None,  # fp32 decoders for fidelity
+                refiner_dtype=None,  # fp32 refiner for fidelity
+                refiner_tile_size=None,
                 stage_gc=False,
             )
             logger.info(
@@ -125,9 +132,14 @@ class CorridorKeyMLXEngine:
             # Full-frame: resize input to img_size
             self._img_size = img_size
             self._model = load_model(
-                checkpoint, img_size=img_size, compile=compile, slim=True,
+                checkpoint,
+                img_size=img_size,
+                compile=compile,
+                slim=True,
                 backbone_size=backbone_size,
-                refiner_dtype=mx.float16,
+                decoder_dtype=None,  # fp32 decoders for fidelity
+                refiner_dtype=None,  # fp32 refiner for fidelity
+                refiner_tile_size=None,
             )
 
     def process_frame(
@@ -148,9 +160,9 @@ class CorridorKeyMLXEngine:
             mask_linear: Coarse alpha hint, uint8 ``(H, W)`` or ``(H, W, 1)``.
             refiner_scale: Blend factor between coarse and refined output.
                 1.0 = fully refined, 0.0 = fully coarse.
-            input_is_linear: Accepted for compat; currently a no-op.
-                ImageNet normalization assumes sRGB inputs.
-            fg_is_straight: If True, foreground uses straight alpha for compositing.
+            input_is_linear: If True, input is linear light — resized in
+                linear space then converted to sRGB for ImageNet normalization.
+            fg_is_straight: If True, foreground uses straight alpha compositing.
             despill_strength: Stub — not yet implemented.
             auto_despeckle: Stub — not yet implemented.
             despeckle_size: Stub — not yet implemented.
@@ -158,9 +170,9 @@ class CorridorKeyMLXEngine:
         Returns:
             Dict with uint8 numpy arrays:
             - ``alpha``: ``(H, W)`` alpha matte
-            - ``fg``: ``(H, W, 3)`` foreground
-            - ``comp``: ``(H, W, 3)`` foreground composited over black
-            - ``processed``: ``(H, W, 3)`` same as ``fg`` (placeholder)
+            - ``fg``: ``(H, W, 3)`` foreground (sRGB, straight)
+            - ``comp``: ``(H, W, 3)`` composited over black (sRGB)
+            - ``processed``: ``(H, W, 4)`` linear premultiplied RGBA
         """
         # -- input validation --
         _validate_image(image)
@@ -176,11 +188,13 @@ class CorridorKeyMLXEngine:
 
         if self._tiled:
             # Tiled: keep full-res, preprocess, run tiled_inference
+            if input_is_linear:
+                rgb_f32 = linear_to_srgb(rgb_f32)
             x = preprocess(rgb_f32, mask_f32)
             outputs = tiled_inference(
                 self._model, x, tile_size=self._tile_size, overlap=self._overlap
             )
-            # NOTE: mx.eval is MLX array materialization, not Python eval()
+            # mx.eval: MLX array materialization (not Python eval)
             mx.eval(outputs)  # noqa: S307
         else:
             # Full-frame: resize to model resolution
@@ -196,14 +210,17 @@ class CorridorKeyMLXEngine:
                 )
                 mask_f32 = np.asarray(mask_pil, dtype=np.float32)[:, :, np.newaxis] / 255.0
 
+            # Linear→sRGB: model expects sRGB (ImageNet norm assumes sRGB)
+            if input_is_linear:
+                rgb_f32 = linear_to_srgb(rgb_f32)
+
             x = preprocess_mlx(rgb_f32, mask_f32)
             outputs = self._model(x)
-            # NOTE: mx.eval is MLX array materialization, not Python eval()
+            # mx.eval: MLX array materialization (not Python eval)
             mx.eval(outputs)  # noqa: S307
 
         # -- select coarse vs refined --
         if self._tiled:
-            # tiled_inference only returns final (refined) outputs
             alpha_out = outputs["alpha_final"]
             fg_out = outputs["fg_final"]
         else:
@@ -230,15 +247,15 @@ class CorridorKeyMLXEngine:
         fg_u8 = postprocess_foreground(fg_out)
         del alpha_out, fg_out
 
-        # -- resize back to original --
+        # -- resize back to original (Lanczos for sharp alpha edges) --
         if alpha_u8.shape[0] != original_h or alpha_u8.shape[1] != original_w:
             target = (original_w, original_h)
             alpha_u8 = np.asarray(
-                Image.fromarray(alpha_u8, mode="L").resize(target, Image.Resampling.BICUBIC),
+                Image.fromarray(alpha_u8, mode="L").resize(target, Image.Resampling.LANCZOS),
                 dtype=np.uint8,
             )
             fg_u8 = np.asarray(
-                Image.fromarray(fg_u8, mode="RGB").resize(target, Image.Resampling.BICUBIC),
+                Image.fromarray(fg_u8, mode="RGB").resize(target, Image.Resampling.LANCZOS),
                 dtype=np.uint8,
             )
 
@@ -257,16 +274,29 @@ class CorridorKeyMLXEngine:
             )
             CorridorKeyMLXEngine._despeckle_warned = True
 
-        # -- composite over black --
-        alpha_3ch = alpha_u8[:, :, np.newaxis].astype(np.float32) / 255.0
-        fg_float = fg_u8.astype(np.float32)
-        comp = (fg_float * alpha_3ch).astype(np.uint8) if fg_is_straight else fg_u8.copy()
+        # -- compositing in linear space (matching PyTorch pipeline) --
+        alpha_f32 = alpha_u8.astype(np.float32) / 255.0
+        fg_f32 = fg_u8.astype(np.float32) / 255.0
+        fg_linear = srgb_to_linear(fg_f32)
+        alpha_3ch = alpha_f32[:, :, np.newaxis]
+
+        # Composite over black in linear space, convert to sRGB for display
+        comp_linear = fg_linear * alpha_3ch if fg_is_straight else fg_linear
+        comp_srgb = linear_to_srgb(comp_linear)
+        comp_u8 = (np.clip(comp_srgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+        # Processed: linear premultiplied RGBA (EXR-ready)
+        premul_rgba = np.concatenate(
+            [fg_linear * alpha_3ch, alpha_f32[:, :, np.newaxis]],
+            axis=-1,
+        )
+        processed_u8 = (np.clip(premul_rgba, 0.0, 1.0) * 255.0).astype(np.uint8)
 
         return {
             "alpha": alpha_u8,
             "fg": fg_u8,
-            "comp": comp,
-            "processed": fg_u8,
+            "comp": comp_u8,
+            "processed": processed_u8,
         }
 
 
