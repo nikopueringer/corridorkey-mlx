@@ -69,7 +69,12 @@ def main() -> None:
     console.print(f"  Keys: {list(ref.keys())}")
 
     # Load model and run inference with fixture input
-    model = GreenFormer(img_size=args.img_size)
+    # Use fp32 everywhere and no refiner tiling for exact parity comparison
+    model = GreenFormer(
+        img_size=args.img_size,
+        decoder_dtype=None,
+        refiner_tile_size=None,
+    )
     model.load_checkpoint(args.checkpoint)
 
     if "input" in ref:

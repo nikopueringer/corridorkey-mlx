@@ -1,8 +1,12 @@
 """Video inference pipeline for CorridorKey MLX.
 
-Processes frame-aligned input + hint MP4s through GreenFormer,
+Processes frame-aligned input video + hint source through GreenFormer,
 yielding per-frame results as a generator. Designed for temporal
 optimization experiments (V0 baseline, V2 backbone skip, etc.).
+
+Supports:
+- Video files (MP4, MOV, etc.) for both input and hint
+- PNG sequence directories for hints (auto-detected when hint_path is a directory)
 
 VideoProcessor is stateful and separate from the single-frame engine —
 video processing has cache, scheduling, and memory management concerns
@@ -23,6 +27,7 @@ import numpy as np
 from PIL import Image
 
 from corridorkey_mlx.io.preprocess_mlx import preprocess_mlx
+from corridorkey_mlx.utils.color import linear_to_srgb
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -62,6 +67,23 @@ def _read_video_frame_cv2(cap: Any, frame_idx: int) -> np.ndarray:
         msg = f"Failed to read frame {frame_idx}"
         raise RuntimeError(msg)
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def _discover_png_sequence(directory: Path) -> list[Path]:
+    """Find and sort all PNG files in a directory. Returns sorted list of paths."""
+    pngs = sorted(directory.glob("*.png"))
+    if not pngs:
+        msg = f"No PNG files found in {directory}"
+        raise FileNotFoundError(msg)
+    return pngs
+
+
+def _read_hint_png(path: Path) -> np.ndarray:
+    """Read a single hint PNG as grayscale uint8 HWC (H, W, 3) for compatibility."""
+    img = Image.open(path).convert("L")
+    gray = np.asarray(img, dtype=np.uint8)
+    # Return as 3-channel so _decode_frame can extract channel uniformly
+    return np.stack([gray, gray, gray], axis=-1)
 
 
 def _resize_frame(frame_u8: np.ndarray, target_size: int) -> np.ndarray:
@@ -109,18 +131,23 @@ class VideoProcessor:
         skip_interval: int = 1,
         ema_alpha: float | None = None,
         async_decode: bool = False,
+        input_is_linear: bool = False,
     ) -> None:
         self.model = model
         self.img_size = img_size
         self.output_dir = output_dir
         self.async_save = async_save
         self.skip_interval = max(1, skip_interval)
+        self.input_is_linear = input_is_linear
         self.ema_alpha = ema_alpha  # None = disabled, 0.6-0.8 typical
         self.async_decode = async_decode  # overlap decode N+1 with GPU N
 
         # Feature cache for backbone skip (bare variables, not a class)
         self._cached_features: list[mx.array] | None = None
         self._cached_frame_idx: int = -1
+
+        # PNG sequence hint paths (set during process_video if hint is a directory)
+        self._hint_png_paths: list[Path] | None = None
 
         # EMA state (output-space blending)
         self._prev_alpha: np.ndarray | None = None
@@ -134,18 +161,19 @@ class VideoProcessor:
         input_path: str | Path,
         hint_path: str | Path,
     ) -> Generator[FrameResult, None, None]:
-        """Process all frames from input + hint videos.
+        """Process all frames from input video + hint source.
 
         Args:
-            input_path: Path to input RGB video (MP4).
-            hint_path: Path to hint/alpha video (MP4). Must have same frame count.
+            input_path: Path to input RGB video (MP4, MOV, etc.).
+            hint_path: Path to hint source — either a video file or a
+                directory of PNG files (auto-detected).
 
         Yields:
             FrameResult for each frame.
 
         Raises:
             ValueError: If frame counts don't match.
-            FileNotFoundError: If video files don't exist.
+            FileNotFoundError: If input/hint not found.
         """
         import cv2
 
@@ -156,15 +184,26 @@ class VideoProcessor:
             msg = f"Input video not found: {input_path}"
             raise FileNotFoundError(msg)
         if not hint_path.exists():
-            msg = f"Hint video not found: {hint_path}"
+            msg = f"Hint not found: {hint_path}"
             raise FileNotFoundError(msg)
 
+        # Detect hint source type: directory of PNGs vs video file
+        hint_is_sequence = hint_path.is_dir()
+        hint_png_paths: list[Path] | None = None
+        hint_cap = None
+
+        if hint_is_sequence:
+            hint_png_paths = _discover_png_sequence(hint_path)
+            hint_frames = len(hint_png_paths)
+            logger.info("Hint source: %d PNGs in %s", hint_frames, hint_path)
+        else:
+            hint_cap = cv2.VideoCapture(str(hint_path))
+            hint_frames = int(hint_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
         input_cap = cv2.VideoCapture(str(input_path))
-        hint_cap = cv2.VideoCapture(str(hint_path))
 
         try:
             input_frames = int(input_cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            hint_frames = int(hint_cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
             # Original video dimensions for output resizing
             orig_w = int(input_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -174,7 +213,7 @@ class VideoProcessor:
             if input_frames != hint_frames:
                 msg = (
                     f"Frame count mismatch: input={input_frames}, hint={hint_frames}. "
-                    f"Input and hint videos must be frame-aligned."
+                    f"Input and hint must be frame-aligned."
                 )
                 raise ValueError(msg)
 
@@ -189,10 +228,15 @@ class VideoProcessor:
             if self.output_dir is not None:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
 
+            # Store hint source for _decode_frame
+            self._hint_png_paths = hint_png_paths
+
             yield from self._process_loop(input_cap, hint_cap, input_frames)
         finally:
             input_cap.release()
-            hint_cap.release()
+            if hint_cap is not None:
+                hint_cap.release()
+            self._hint_png_paths = None
             # Clean up after full video — NOT per frame
             mx.clear_cache()
 
@@ -208,15 +252,29 @@ class VideoProcessor:
         """Decode + resize a single frame pair. Returns (rgb_f32, mask_f32, decode_ms)."""
         t_decode = time.perf_counter()
         rgb_u8 = _read_video_frame_cv2(input_cap, frame_idx)
-        hint_u8 = _read_video_frame_cv2(hint_cap, frame_idx)
 
-        rgb_f32 = _resize_frame(rgb_u8, self.img_size)
-        hint_gray_u8 = hint_u8[:, :, 2]
+        # Read hint from PNG sequence or video
+        if self._hint_png_paths is not None:
+            hint_u8 = _read_hint_png(self._hint_png_paths[frame_idx])
+            # PNG hints are already grayscale — all channels identical
+            hint_gray_u8 = hint_u8[:, :, 0]
+        else:
+            hint_u8 = _read_video_frame_cv2(hint_cap, frame_idx)
+            # Video hints: use blue channel (legacy convention)
+            hint_gray_u8 = hint_u8[:, :, 2]
+
+        if self.input_is_linear:
+            # Linear input: resize in linear space, then convert to sRGB
+            # (model expects sRGB — ImageNet normalization assumes sRGB)
+            rgb_f32_linear = _resize_frame(rgb_u8, self.img_size)
+            rgb_f32 = linear_to_srgb(rgb_f32_linear)
+        else:
+            rgb_f32 = _resize_frame(rgb_u8, self.img_size)
+
         hint_pil = Image.fromarray(hint_gray_u8, mode="L")
         if hint_pil.size != (self.img_size, self.img_size):
-            hint_pil = hint_pil.resize(
-                (self.img_size, self.img_size), Image.Resampling.BICUBIC
-            )
+            hint_pil = hint_pil.resize((self.img_size, self.img_size), Image.Resampling.BICUBIC)
+        # Alpha hint stays in linear space (not gamma-corrected)
         mask_f32 = np.asarray(hint_pil, dtype=np.float32)[:, :, np.newaxis] / 255.0
         decode_ms = (time.perf_counter() - t_decode) * 1000.0
         return rgb_f32, mask_f32, decode_ms
@@ -266,13 +324,9 @@ class VideoProcessor:
         # Resize back to original video dimensions
         if self._orig_size != (self.img_size, self.img_size):
             alpha_pil = Image.fromarray(alpha_u8, mode="L")
-            alpha_u8 = np.asarray(
-                alpha_pil.resize(self._orig_size, Image.Resampling.LANCZOS)
-            )
+            alpha_u8 = np.asarray(alpha_pil.resize(self._orig_size, Image.Resampling.LANCZOS))
             fg_pil = Image.fromarray(fg_u8, mode="RGB")
-            fg_u8 = np.asarray(
-                fg_pil.resize(self._orig_size, Image.Resampling.LANCZOS)
-            )
+            fg_u8 = np.asarray(fg_pil.resize(self._orig_size, Image.Resampling.LANCZOS))
 
         return alpha_u8, fg_u8
 
@@ -335,9 +389,7 @@ class VideoProcessor:
                     infer_ms = (time.perf_counter() - t_infer) * 1000.0
                     alpha_u8, fg_u8 = self._postprocess_frame(outputs)
                     if frame_idx + 1 < num_frames:
-                        next_decode = self._decode_frame(
-                            input_cap, hint_cap, frame_idx + 1
-                        )
+                        next_decode = self._decode_frame(input_cap, hint_cap, frame_idx + 1)
 
                 if is_keyframe:
                     self._cached_frame_idx = frame_idx
