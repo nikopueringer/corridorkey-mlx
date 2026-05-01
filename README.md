@@ -56,8 +56,22 @@ uv sync --group dev
 
 ### Download weights
 
-Model weights (~400 MB) are distributed via GitHub Releases — not committed to git
-(binary blobs bloat history and exceed Git LFS free tiers).
+Model weights (~400 MB each) are distributed via GitHub Releases — not committed
+to git (binary blobs bloat history and exceed Git LFS free tiers).
+
+There are two checkpoints, both produced by the same conversion script
+(`scripts/convert_weights.py`) from the matching CorridorKey PyTorch source
+checkpoint:
+
+| Asset | Source PyTorch checkpoint | Use for |
+|---|---|---|
+| `corridorkey_mlx.safetensors` | [`nikopueringer/CorridorKey_v1.0`](https://huggingface.co/nikopueringer/CorridorKey_v1.0) | Green-screen plates (default) |
+| `corridorkey_blue_mlx.safetensors` | [`nikopueringer/CorridorKeyBlue_1.0`](https://huggingface.co/nikopueringer/CorridorKeyBlue_1.0) | Blue-screen plates |
+
+The architecture is identical (same `GreenFormer` config, same Hiera backbone) —
+only the trained weights differ. The CorridorKey Python CLI loads whichever asset
+matches the user's `--screen-color` choice; you can also pass either path directly
+to `scripts/infer.py --checkpoint ...`.
 
 **CLI (quickest):**
 
@@ -135,6 +149,14 @@ Convert the PyTorch checkpoint to MLX safetensors (one-time):
 uv run python scripts/convert_weights.py \
     --checkpoint checkpoints/CorridorKey_v1.0.pth \
     --output checkpoints/corridorkey_mlx.safetensors
+```
+
+For the blue-screen weights, point the same script at the blue source checkpoint:
+
+```bash
+uv run python scripts/convert_weights.py \
+    --checkpoint checkpoints/CorridorKeyBlue_1.0.pth \
+    --output checkpoints/corridorkey_blue_mlx.safetensors
 ```
 
 ### Single-image inference

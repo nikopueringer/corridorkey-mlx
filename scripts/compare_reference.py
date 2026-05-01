@@ -66,7 +66,8 @@ def main() -> None:
     model.load_checkpoint(args.checkpoint)
 
     if "input" in ref:
-        x = mx.array(ref["input"])
+        # PyTorch fixture is NCHW; MLX conv2d expects NHWC.
+        x = mx.array(np.transpose(ref["input"], (0, 2, 3, 1)))
     else:
         console.print("[yellow]No 'input' key in fixture, using random input[/yellow]")
         mx.random.seed(42)
@@ -93,6 +94,9 @@ def main() -> None:
 
         ref_tensor = ref[ref_key]
         mlx_tensor = np.array(outputs[mlx_key])
+        # MLX outputs are NHWC; reference is NCHW. Permute back for the diff.
+        if mlx_tensor.ndim == 4:
+            mlx_tensor = np.transpose(mlx_tensor, (0, 3, 1, 2))
 
         if ref_tensor.shape != mlx_tensor.shape:
             table.add_row(
